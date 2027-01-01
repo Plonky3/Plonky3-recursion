@@ -424,19 +424,18 @@ impl<F: Field> Circuit<F> {
 
                     // 3-state for a and c:
                     //   0 = skip (not defined, not private/hint → unconstrained)
-                    //   1 = reader (already defined by another table)
+                    //   1 = reader (already defined by another table, or created by this row's `out`)
                     //   2 = creator (private input or hint output, first use → this row creates it)
                     //
                     // Guard: if the `out` slot is the creator for this op (!out_already_defined)
-                    // and a (or c) aliases `out` (same WitnessId), skip the a/c creator role to
-                    // avoid double-creation.  This happens in e.g. BoolCheck where a = c = out.
+                    // and a (or c) aliases `out` (same WitnessId), a/c reads the value that `out`
+                    // creates. This avoids double-creation and keeps the operand column tied to
+                    // the witness. This happens in e.g. BoolCheck where a = c = out.
                     let a_defined = (a.0 as usize) < defined.len() && defined[a.0 as usize];
                     let a_aliased_by_out = !out_already_defined && a.0 == out.0;
-                    let a_state: F = if a_defined {
+                    let a_state: F = if a_defined || a_aliased_by_out {
                         F::ONE // reader
-                    } else if (private_input_wids.contains(&a.0) || hint_output_wids.contains(&a.0))
-                        && !a_aliased_by_out
-                    {
+                    } else if private_input_wids.contains(&a.0) || hint_output_wids.contains(&a.0) {
                         F::TWO // creator (private input or hint output)
                     } else {
                         F::ZERO // skip
@@ -449,11 +448,10 @@ impl<F: Field> Circuit<F> {
                     let (c_wid, c_state) = c.as_ref().map_or((WitnessId(0), F::ZERO), |w| {
                         let c_defined = (w.0 as usize) < defined.len() && defined[w.0 as usize];
                         let c_aliased_by_out = !out_already_defined && w.0 == out.0;
-                        let c_state = if c_defined {
+                        let c_state = if c_defined || c_aliased_by_out {
                             F::ONE // reader
-                        } else if (private_input_wids.contains(&w.0)
-                            || hint_output_wids.contains(&w.0))
-                            && !c_aliased_by_out
+                        } else if private_input_wids.contains(&w.0)
+                            || hint_output_wids.contains(&w.0)
                         {
                             F::TWO // creator (private input or hint output)
                         } else {
@@ -997,6 +995,38 @@ mod tests {
                 recompose_coeff_creator_wids: hashbrown::HashSet::new(),
             }
         );
+    }
+
+    /// An operand that aliases the `out` its own row creates is a reader of that witness, so its
+    /// column stays tied to the value on the `WitnessChecks` bus.
+    #[test]
+    fn an_operand_aliasing_a_created_out_reads_it() {
+        let ops = vec![
+            Op::Const {
+                out: WitnessId(0),
+                val: F::ZERO,
+            },
+            Op::Alu {
+                kind: AluOpKind::BoolCheck,
+                a: WitnessId(1),
+                b: WitnessId(0),
+                c: Some(WitnessId(1)),
+                out: WitnessId(1),
+                intermediate_out: None,
+            },
+        ];
+        let mut circuit = make_circuit(ops);
+        circuit.witness_count = 2;
+        circuit.private_input_rows = vec![WitnessId(1)];
+
+        let result = circuit.generate_preprocessed_columns::<1>().unwrap();
+        let alu = &result.primitive[PrimitiveOpType::Alu as usize];
+        let (a_state, c_state, out_is_creator) = (alu[8], alu[10], alu[11]);
+        assert_eq!(a_state, F::ONE);
+        assert_eq!(c_state, F::ONE);
+        assert_eq!(out_is_creator, F::ONE);
+        // `a` and `c` each read witness 1 once.
+        assert_eq!(result.ext_reads[1], 2);
     }
 
     #[test]
